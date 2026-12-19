@@ -1,0 +1,227 @@
+name: Build Windows Setup Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release name (leave blank to auto-name with version + commit)'
+        type: string
+        default: ''
+      bypass_cache:
+        description: 'Build dependencies afresh without restoring or saving caches'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: windows-setup-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  JOBS: '4'
+  QT_VERSION: '6.8.3'
+  AQT_VERSION: '3.3.0'
+  WINDOWS_BUILD_IMAGE: registry.videolan.org/vlc-debian-win64-posix@sha256:8e83e800036f8f4a6da1031a6b80c2b5bad8337259c072ffa22398baaeaad880
+
+jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      github_tag: ${{ steps.version.outputs.github_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Read Hakone version
+        id: version
+        env:
+          CUSTOM_TAG: ${{ inputs.release_tag }}
+        run: |
+          version=$(python3 extras/package/release/version.py)
+          short_sha=$(git rev-parse --short HEAD)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ -n "$CUSTOM_TAG" ]]; then
+            echo "github_tag=$CUSTOM_TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "github_tag=${version}-win-${short_sha}" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "$version" == *-* ]]; then
+            echo 'prerelease=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'prerelease=false' >> "$GITHUB_OUTPUT"
+          fi
+
+  windows:
+    needs: prepare
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.version }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Make room for Windows contrib compilation
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h .
+      - name: Fingerprint Windows dependencies
+        id: deps-key
+        run: python3 extras/package/release/dependency-cache.py key
+      - name: Restore Windows dependency SDK
+        if: ${{ !inputs.bypass_cache }}
+        id: deps-restore
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ steps.deps-key.outputs.paths }}
+          key: ${{ steps.deps-key.outputs.key }}
+      - name: Restore Windows dependency downloads
+        if: ${{ !inputs.bypass_cache }}
+        id: downloads-restore
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: contrib/tarballs
+          key: ${{ steps.deps-key.outputs.download_key }}
+          restore-keys: release-win64-downloads-v1-
+      - name: Prepare Windows dependencies
+        id: dependencies
+        env:
+          RELEASE_DEPS_CACHE_KEY: ${{ steps.deps-key.outputs.key }}
+        run: |
+          docker run --rm --user root -v "$PWD:/src" -w /src -e JOBS \
+            -e RELEASE_DEPS_CACHE_KEY \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
+            "$WINDOWS_BUILD_IMAGE" bash extras/package/release/build-windows.sh --dependencies-only
+          if [[ -f build-release-cache/windows-dependencies.json ]]; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save Windows dependency SDK
+        if: ${{ !inputs.bypass_cache && steps.deps-restore.outputs.cache-hit != 'true' && steps.dependencies.outputs.ready == 'true' }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ steps.deps-key.outputs.paths }}
+          key: ${{ steps.deps-key.outputs.key }}
+      - name: Save Windows dependency downloads
+        if: ${{ !inputs.bypass_cache && steps.downloads-restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: contrib/tarballs
+          key: ${{ steps.deps-key.outputs.download_key }}
+      - name: Build and package portable archive and NSIS installer
+        env:
+          OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
+          RELEASE_DEPS_CACHE_KEY: ${{ steps.deps-key.outputs.key }}
+        run: >-
+          docker run --rm --user root -v "$PWD:/src" -w /src -e JOBS -e RELEASE_TAG
+          -e OPENSUBTITLES_API_KEY -e RELEASE_DEPS_CACHE_KEY
+          -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src
+          "$WINDOWS_BUILD_IMAGE"
+          bash extras/package/release/build-windows.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.version }}-win64-build
+          path: |
+            build-release-output/*.zip
+            build-release-output/*.exe
+            build-release-output/*.sha256
+            build-release-output/*-build.json
+          if-no-files-found: error
+
+  windows-smoke:
+    needs: [prepare, windows]
+    permissions:
+      contents: write
+      actions: read
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.version }}
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.version }}-win64-build
+          path: downloads
+      - name: Verify portable package
+        shell: pwsh
+        run: |
+          Expand-Archive downloads/hakone-${{ needs.prepare.outputs.version }}-win64.zip "$env:RUNNER_TEMP/relocated"
+          $hakone = "$env:RUNNER_TEMP/relocated/hakone-win64/hakone.exe"
+          python extras/package/release/version.py "$env:RELEASE_TAG" --executable $hakone --require-module qt --require-module avcodec --require-module medialibrary
+          if ($LASTEXITCODE -ne 0) { throw 'Compiled version or required plugin verification failed' }
+          python -c "import wave; w=wave.open('sample.wav','wb'); w.setparams((1,2,48000,0,'NONE','not compressed')); w.writeframes(b'\0\0'*96000); w.close()"
+          $sample = (Resolve-Path sample.wav).Path
+          foreach ($attempt in 1..2) {
+            $log = "$env:RUNNER_TEMP/hakone-smoke-$attempt.log"
+            $process = Start-Process $hakone -ArgumentList '--ignore-config','-vv','-I','qt','--no-video','--aout=dummy','--no-qt-privacy-ask','--no-qt-updates-notif','--no-media-library','--no-metadata-network-access','--play-and-exit','--file-logging',"--logfile=$log",$sample -PassThru
+            if (-not $process.WaitForExit(60000)) { $process.Kill(); throw 'Hakone startup timed out' }
+            if ($process.ExitCode -ne 0) { throw "Hakone exited $($process.ExitCode)" }
+            $messages = Get-Content $log -Raw
+            if ($messages -notmatch 'using interface module "qt"') { throw 'Qt interface did not start' }
+            if ($messages -notmatch 'using audio decoder module') { throw 'Audio decoder did not start' }
+            if ($messages -match 'failed to load component|QQmlApplicationEngine failed|is not installed|qml loading|Cannot load the (VLC|Hakone) interface|svg icon plugin is not found|Scene Graph Error|Failed to create RHI|Failed to initialize graphics backend') { throw 'Qt interface reported a startup failure' }
+          }
+      - name: Find or install WiX 3
+        shell: pwsh
+        run: |
+          $wix = @($env:WIX, "${env:ProgramFiles(x86)}\WiX Toolset v3.14\") |
+            Where-Object { $_ -and (Test-Path (Join-Path $_ 'bin\candle.exe')) } | Select-Object -First 1
+          if (-not $wix) {
+            choco install wixtoolset --version 3.14.1 --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'WiX 3.14.1 could not be installed' }
+            $wix = "${env:ProgramFiles(x86)}\WiX Toolset v3.14\"
+          }
+          & (Join-Path $wix 'bin\candle.exe') -? | Select-Object -First 1
+          "WIX_BIN=$(Join-Path $wix 'bin')" >> $env:GITHUB_ENV
+      - name: Build MSI installer
+        shell: pwsh
+        run: |
+          Expand-Archive downloads/hakone-$env:RELEASE_TAG-win64.zip "$env:RUNNER_TEMP/msi-package"
+          Remove-Item "$env:RUNNER_TEMP/msi-package/hakone-win64/portable" -Recurse -Force
+          python extras/package/release/build-msi.py "$env:RUNNER_TEMP/msi-package/hakone-win64" --output downloads --wix $env:WIX_BIN
+          if ($LASTEXITCODE -ne 0) { throw 'MSI build failed' }
+      - name: Install, run and uninstall both installers
+        shell: pwsh
+        run: >-
+          ./extras/package/release/test-windows-installers.ps1 -Downloads downloads -Tag $env:RELEASE_TAG
+          -Reference "$env:RUNNER_TEMP/msi-package/hakone-win64"
+      - name: Keep installer logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.version }}-win64-installer-logs
+          path: ${{ runner.temp }}/hakone-msi-*.log
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.version }}-win64
+          path: |
+            downloads/*.zip
+            downloads/*.exe
+            downloads/*.msi
+            downloads/*.sha256
+            downloads/*-build.json
+          if-no-files-found: error
+      - name: Publish Windows Setup Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare.outputs.github_tag }}
+          name: "Hakone Windows Setup (${{ needs.prepare.outputs.github_tag }})"
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            downloads/*.exe
+            downloads/*.msi
+            downloads/*.zip
+            downloads/*.sha256
+            downloads/*-build.json
